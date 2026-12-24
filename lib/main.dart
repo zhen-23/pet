@@ -136,6 +136,8 @@ class _HomePageState extends State<HomePage> {
   bool _isLoading = true;
   String? _loadError;
   int _selectedIndex = 0;
+  String _poisonSpecies = '狗';
+  String? _poisonCategory;
   int _currentPetPage = 0;
   String? _activePetId;
 
@@ -1270,23 +1272,71 @@ class _HomePageState extends State<HomePage> {
   }
 
   Widget _buildPoisonInfoPage() {
-    const hazards = [
-      (
-        '常見食物',
-        '巧克力、葡萄／葡萄乾、洋蔥／大蒜、木糖醇等可能傷害寵物；不同物種與攝取量風險不同。',
-        Icons.no_food_outlined,
-      ),
-      (
-        '植物',
-        '百合對貓尤其危險；植物種類不確定時，先避免讓毛孩接觸或啃食。',
-        Icons.local_florist_outlined,
-      ),
-      (
-        '藥品與家用品',
-        '人用藥、清潔用品及殺蟲產品請收在毛孩拿不到的地方；不要自行餵人用藥。',
-        Icons.cleaning_services_outlined,
-      ),
-    ];
+    const bySpecies = <String, List<(String, String, IconData)>>{
+      '狗': [
+        ('巧克力', '可影響心臟與神經系統，烘焙用巧克力及可可粉尤其需要注意。', Icons.no_food_outlined),
+        ('葡萄／葡萄乾', '可能造成急性腎損傷，誤食後應立即聯絡獸醫。', Icons.grass_outlined),
+        ('木糖醇', '無糖口香糖等可能含木糖醇，會造成低血糖等嚴重問題。', Icons.cookie_outlined),
+        ('蘇鐵', '種子等部位有毒，可能造成嚴重肝損傷。', Icons.local_florist_outlined),
+        ('清潔用品', '濃縮清潔劑可能刺激或灼傷口腔。收好產品並避免舔食。', Icons.cleaning_services_outlined),
+        ('人用止痛藥', '布洛芬等人用藥可能傷害狗，僅依獸醫指示用藥。', Icons.medication_outlined),
+      ],
+      '貓': [
+        ('百合', '真百合與萱草的花粉、葉片及花瓶水都可能造成腎損傷。', Icons.local_florist_outlined),
+        ('乙醯胺酚', '常見人用止痛藥對貓可能致命，勿自行餵藥。', Icons.medication_outlined),
+        ('犬用除蚤藥', '部分含百滅寧的犬用產品對貓非常危險。', Icons.cleaning_services_outlined),
+        ('洋蔥／大蒜', '可能損傷紅血球；生熟及粉末都應避免。', Icons.no_food_outlined),
+        ('清潔用品', '濃縮清潔劑可能造成刺激或灼傷，避免接觸與舔食。', Icons.cleaning_services_outlined),
+        ('精油', '部分精油可能傷害貓，避免讓貓接觸或舔食。', Icons.cleaning_services_outlined),
+      ],
+      '兔子': [
+        ('酪梨', '可能引起腸胃及心肺問題，避免餵食。', Icons.no_food_outlined),
+        ('巧克力', '可能造成嚴重腸胃問題。', Icons.cookie_outlined),
+        ('有毒植物', '鈴蘭等植物可能有毒；不明植物先隔離。', Icons.local_florist_outlined),
+      ],
+      '鳥類': [
+        ('酪梨', '鳥類對酪梨毒性敏感，可能發生心肺問題。', Icons.no_food_outlined),
+        ('巧克力／咖啡因', '可能傷害鳥類，避免餵食。', Icons.cookie_outlined),
+        ('清潔用品', '清潔劑與揮發性產品可能危害鳥類，避免接觸與吸入。', Icons.cleaning_services_outlined),
+      ],
+      '天竺鼠': [
+        ('酪梨', '可能造成中毒及心肺問題，避免餵食。', Icons.no_food_outlined),
+        ('有毒盆栽', '天竺鼠可能啃咬植物，請隔離不明或有毒植物。', Icons.local_florist_outlined),
+        ('藥品', '部分抗生素可能嚴重擾亂腸道，僅依獸醫指示用藥。', Icons.medication_outlined),
+      ],
+      '其他／爬蟲': [
+        ('藥品與清潔劑', '避免接觸人用藥與清潔產品；爬蟲的風險須依物種向特殊寵物獸醫確認。', Icons.cleaning_services_outlined),
+        ('不明植物與食物', '不同物種飲食需求差異很大，請先確認植物與食物適合該物種。', Icons.local_florist_outlined),
+      ],
+    };
+    final hazards = bySpecies[_poisonSpecies]!;
+    const categories = <String, IconData>{
+      '植物類': Icons.local_florist_outlined,
+      '食物類': Icons.no_food_outlined,
+      '環境類': Icons.cleaning_services_outlined,
+      '藥物類': Icons.medication_outlined,
+    };
+    const hazardCategories = <String, String>{
+      '巧克力': '食物類',
+      '葡萄／葡萄乾': '食物類',
+      '木糖醇': '食物類',
+      '蘇鐵': '植物類',
+      '百合': '植物類',
+      '乙醯胺酚': '藥物類',
+      '犬用除蚤藥': '藥物類',
+      '洋蔥／大蒜': '食物類',
+      '酪梨': '食物類',
+      '有毒植物': '植物類',
+      '巧克力／咖啡因': '食物類',
+      '清潔用品': '環境類',
+      '精油': '環境類',
+      '人用止痛藥': '藥物類',
+      '有毒盆栽': '植物類',
+      '藥品': '藥物類',
+      '藥品與清潔劑': '藥物類',
+      '不明植物與食物': '植物類',
+    };
+    String? categoryFor(String name) => hazardCategories[name];
     return ListView(
       padding: const EdgeInsets.all(20),
       children: [
@@ -1296,6 +1346,27 @@ class _HomePageState extends State<HomePage> {
         ),
         const SizedBox(height: 8),
         const Text('常見居家風險速查；實際危險程度依物種、種類與攝取量而異。'),
+        const Text('目前依物種分類；同一物種的不同品種仍需依個體情況諮詢獸醫。'),
+        const SizedBox(height: 14),
+        DropdownButtonFormField<String>(
+          value: _poisonSpecies,
+          decoration: const InputDecoration(
+            labelText: '選擇寵物種類',
+            border: OutlineInputBorder(),
+          ),
+          items: bySpecies.keys.map((species) => DropdownMenuItem(
+            value: species,
+            child: Text(species),
+          )).toList(),
+          onChanged: (species) {
+            if (species != null) {
+              setState(() {
+                _poisonSpecies = species;
+                _poisonCategory = null;
+              });
+            }
+          },
+        ),
         const SizedBox(height: 16),
         Card(
           color: const Color(0xFFFFE8DC),
@@ -1320,14 +1391,54 @@ class _HomePageState extends State<HomePage> {
           ),
         ),
         const SizedBox(height: 12),
-        ...hazards.map(
+        if (_poisonCategory == null)
+          ...categories.entries.map((category) => Card(
+                color: Colors.white,
+                child: ListTile(
+                  leading: Icon(category.value, color: const Color(0xFF9B563E)),
+                  title: Text(category.key),
+                  subtitle: Text('${hazards.where((h) => categoryFor(h.$1) == category.key).length} 項資訊'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => setState(() => _poisonCategory = category.key),
+                ),
+              )),
+        if (_poisonCategory != null) ...[
+          TextButton.icon(
+            onPressed: () => setState(() => _poisonCategory = null),
+            icon: const Icon(Icons.arrow_back),
+            label: const Text('返回分類'),
+          ),
+          Text('$_poisonSpecies · $_poisonCategory',
+              style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+          if (!hazards.any((h) => categoryFor(h.$1) == _poisonCategory))
+            const Padding(
+              padding: EdgeInsets.all(16),
+              child: Text('此分類目前沒有收錄資料。若有疑慮請諮詢獸醫。'),
+            ),
+        ],
+        if (_poisonCategory != null)
+        ...hazards.where((h) => categoryFor(h.$1) == _poisonCategory).map(
           (hazard) => Card(
             color: Colors.white,
-            child: ListTile(
-              leading: Icon(hazard.$3, color: const Color(0xFF9B563E)),
-              title: Text(hazard.$1),
-              subtitle: Text(hazard.$2),
-              isThreeLine: true,
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(hazard.$3, color: const Color(0xFF9B563E)),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(hazard.$1, style: const TextStyle(fontWeight: FontWeight.bold)),
+                        const SizedBox(height: 4),
+                        Text(hazard.$2),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
         ),
