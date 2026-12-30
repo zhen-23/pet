@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -37,6 +39,8 @@ class DiaryEntry {
     required this.date,
     this.photoBase64,
     this.petId,
+    this.healthTags = const [],
+    this.category = '未分類',
   });
 
   final String title;
@@ -44,6 +48,8 @@ class DiaryEntry {
   final DateTime date;
   final String? photoBase64;
   final String? petId;
+  final List<String> healthTags;
+  final String category;
 
   Map<String, dynamic> toJson() => {
         'title': title,
@@ -51,6 +57,8 @@ class DiaryEntry {
         'date': date.toIso8601String(),
         'photoBase64': photoBase64,
         'petId': petId,
+        'healthTags': healthTags,
+        'category': category,
       };
 
   factory DiaryEntry.fromJson(Map<String, dynamic> json) {
@@ -60,6 +68,8 @@ class DiaryEntry {
       date: DateTime.parse(json['date'] as String),
       photoBase64: json['photoBase64'] as String?,
       petId: json['petId'] as String?,
+      healthTags: (json['healthTags'] as List<dynamic>?)?.whereType<String>().toList() ?? const [],
+      category: json['category'] as String? ?? '未分類',
     );
   }
 }
@@ -138,6 +148,18 @@ class _HomePageState extends State<HomePage> {
   int _selectedIndex = 0;
   String _poisonSpecies = '狗';
   String? _poisonCategory;
+  String _poisonQuery = '';
+  Timer? _timelineSearchTimer;
+  Timer? _poisonSearchTimer;
+  final Map<String, Uint8List> _photoCache = {};
+  String _timelineQuery = '';
+  String? _timelinePet;
+  String? _timelineCategory;
+  String? _timelineHealth;
+  DateTime? _timelineDate;
+  static const _diaryCategories = [
+    '未分類', '吃飯', '散步', '玩耍', '睡眠', '洗澡', '看診', '成長紀錄', '其他',
+  ];
   int _currentPetPage = 0;
   String? _activePetId;
 
@@ -158,6 +180,9 @@ class _HomePageState extends State<HomePage> {
 
   @override
   void dispose() {
+    _timelineSearchTimer?.cancel();
+    _poisonSearchTimer?.cancel();
+    _photoCache.clear();
     _petPageController.dispose();
     super.dispose();
   }
@@ -344,27 +369,36 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  Future<void> _addPet() async {
-    final nameController = TextEditingController();
-    final breedController = TextEditingController();
-    final ageController = TextEditingController();
-    Uint8List? photoBytes;
+  Future<void> _addPet() => _showPetEditor();
+
+  Future<void> _showPetEditor({PetProfile? existing}) async {
+    final nameController = TextEditingController(text: existing?.name ?? '');
+    final breedController = TextEditingController(text: existing?.breed ?? '');
+    final ageController = TextEditingController(text: existing?.age ?? '');
+    final initialPhoto = _decodePhoto(existing?.photoBase64);
+    Uint8List? photoBytes = initialPhoto;
+    bool nameMissing = false;
 
     final pet = await showDialog<PetProfile>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => AlertDialog(
         scrollable: true,
-        title: const Text('新增毛孩'),
+        title: Text(existing == null ? '新增毛孩' : '編輯毛孩資料'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             TextField(
               controller: nameController,
               autofocus: true,
-              decoration: const InputDecoration(
+              decoration: InputDecoration(
                 labelText: '名字 *',
                 hintText: '例如：小白',
+                errorText: nameMissing ? '請輸入毛孩名字' : null,
               ),
+              onChanged: (_) {
+                if (nameMissing) setDialogState(() => nameMissing = false);
+              },
             ),
             const SizedBox(height: 10),
             TextField(
@@ -384,6 +418,7 @@ class _HomePageState extends State<HomePage> {
             ),
             const SizedBox(height: 14),
             _DiaryPhotoPicker(
+              initialBytes: initialPhoto,
               onChanged: (bytes) => photoBytes = bytes,
             ),
           ],
@@ -396,11 +431,14 @@ class _HomePageState extends State<HomePage> {
           FilledButton(
             onPressed: () {
               final name = nameController.text.trim();
-              if (name.isEmpty) return;
+              if (name.isEmpty) {
+                setDialogState(() => nameMissing = true);
+                return;
+              }
               Navigator.pop(
                 dialogContext,
                 PetProfile(
-                  id: DateTime.now().microsecondsSinceEpoch.toString(),
+                  id: existing?.id ?? DateTime.now().microsecondsSinceEpoch.toString(),
                   name: name,
                   breed: breedController.text.trim(),
                   age: ageController.text.trim(),
@@ -412,7 +450,7 @@ class _HomePageState extends State<HomePage> {
             child: const Text('儲存'),
           ),
         ],
-      ),
+      )),
     );
 
     nameController.dispose();
@@ -420,9 +458,35 @@ class _HomePageState extends State<HomePage> {
     ageController.dispose();
 
     if (pet == null || !mounted) return;
-    setState(() => _pets.add(pet));
     try {
+      final index = _pets.indexWhere((item) => item.id == pet.id);
+      final previous = index < 0 ? null : _pets[index];
+      setState(() {
+        if (index < 0) {
+          _pets.add(pet);
+        } else {
+          _pets[index] = pet;
+        }
+      });
+      try {
       await _savePets();
+      } catch (_) {
+        if (mounted) {
+          setState(() {
+            if (index < 0) {
+              _pets.removeWhere((item) => item.id == pet.id);
+            } else if (previous != null) {
+              _pets[index] = previous;
+            }
+          });
+        }
+        rethrow;
+      }
+      if (mounted && existing != null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('毛孩資料已更新。')),
+        );
+      }
     } catch (error) {
       debugPrint('儲存毛孩資料失敗：$error');
       if (mounted) {
@@ -438,10 +502,13 @@ class _HomePageState extends State<HomePage> {
     final descriptionController = TextEditingController();
     Uint8List? photoBytes;
     String? selectedPetId = pet?.id;
+    final healthTags = <String>{};
+    var category = '未分類';
+    var diaryDate = DateTime.now();
 
     final entry = await showDialog<DiaryEntry>(
       context: context,
-      builder: (dialogContext) {
+      builder: (dialogContext) => StatefulBuilder(builder: (context, setDialogState) {
         return AlertDialog(
           scrollable: true,
           title: Text(pet == null ? '新增日記' : '新增${pet.name}的日記'),
@@ -465,6 +532,7 @@ class _HomePageState extends State<HomePage> {
                   alignLabelWithHint: true,
                 ),
               ),
+              _DiaryDraftButton(controller: descriptionController),
               if (pet == null && _pets.isNotEmpty) ...[
                 const SizedBox(height: 12),
                 DropdownButtonFormField<String?>(
@@ -486,6 +554,39 @@ class _HomePageState extends State<HomePage> {
                 ),
               ],
               const SizedBox(height: 16),
+              OutlinedButton.icon(
+                icon: const Icon(Icons.calendar_today_outlined),
+                label: Text('日記日期 ${diaryDate.year}/${diaryDate.month}/${diaryDate.day}'),
+                onPressed: () async {
+                  final date = await showDatePicker(
+                    context: dialogContext,
+                    initialDate: diaryDate,
+                    firstDate: DateTime(1900),
+                    lastDate: DateTime.now(),
+                  );
+                  if (date != null && dialogContext.mounted) {
+                    setDialogState(() => diaryDate = date);
+                  }
+                },
+              ),
+              DropdownButtonFormField<String>(
+                value: category,
+                decoration: const InputDecoration(labelText: '生活分類'),
+                items: _diaryCategories.map((item) => DropdownMenuItem(
+                  value: item, child: Text(item),
+                )).toList(),
+                onChanged: (value) {
+                  if (value != null) setDialogState(() => category = value);
+                },
+              ),
+              const SizedBox(height: 16),
+              _HealthTagPicker(
+                selected: healthTags,
+                onChanged: (tags) {
+                  healthTags..clear()..addAll(tags);
+                },
+              ),
+              const SizedBox(height: 16),
               _DiaryPhotoPicker(
                 onChanged: (bytes) => photoBytes = bytes,
               ),
@@ -506,10 +607,12 @@ class _HomePageState extends State<HomePage> {
                   DiaryEntry(
                     title: title,
                     description: descriptionController.text.trim(),
-                    date: DateTime.now(),
+                    date: diaryDate,
                     photoBase64:
                         photoBytes == null ? null : base64Encode(photoBytes!),
                     petId: selectedPetId,
+                    healthTags: healthTags.toList(),
+                    category: category,
                   ),
                 );
               },
@@ -517,7 +620,7 @@ class _HomePageState extends State<HomePage> {
             ),
           ],
         );
-      },
+      }),
     );
 
     titleController.dispose();
@@ -555,10 +658,13 @@ class _HomePageState extends State<HomePage> {
     );
     Uint8List? photoBytes = _decodePhoto(entry.photoBase64);
     String? selectedPetId = entry.petId;
+    final healthTags = entry.healthTags.toSet();
+    var category = entry.category;
+    var diaryDate = entry.date;
 
     final updatedEntry = await showDialog<DiaryEntry>(
       context: context,
-      builder: (dialogContext) {
+      builder: (dialogContext) => StatefulBuilder(builder: (context, setDialogState) {
         return AlertDialog(
           scrollable: true,
           title: const Text('編輯日記'),
@@ -583,6 +689,7 @@ class _HomePageState extends State<HomePage> {
                   alignLabelWithHint: true,
                 ),
               ),
+              _DiaryDraftButton(controller: descriptionController),
               if (_pets.isNotEmpty) ...[
                 const SizedBox(height: 12),
                 DropdownButtonFormField<String?>(
@@ -603,6 +710,39 @@ class _HomePageState extends State<HomePage> {
                   onChanged: (value) => selectedPetId = value,
                 ),
               ],
+              const SizedBox(height: 16),
+              OutlinedButton.icon(
+                icon: const Icon(Icons.calendar_today_outlined),
+                label: Text('日記日期 ${diaryDate.year}/${diaryDate.month}/${diaryDate.day}'),
+                onPressed: () async {
+                  final date = await showDatePicker(
+                    context: dialogContext,
+                    initialDate: diaryDate.isAfter(DateTime.now()) ? DateTime.now() : diaryDate,
+                    firstDate: DateTime(1900),
+                    lastDate: DateTime.now().add(const Duration(days: 3650)),
+                  );
+                  if (date != null && dialogContext.mounted) {
+                    setDialogState(() => diaryDate = date);
+                  }
+                },
+              ),
+              DropdownButtonFormField<String>(
+                value: _diaryCategories.contains(category) ? category : '未分類',
+                decoration: const InputDecoration(labelText: '生活分類'),
+                items: _diaryCategories.map((item) => DropdownMenuItem(
+                  value: item, child: Text(item),
+                )).toList(),
+                onChanged: (value) {
+                  if (value != null) setDialogState(() => category = value);
+                },
+              ),
+              const SizedBox(height: 16),
+              _HealthTagPicker(
+                selected: healthTags,
+                onChanged: (tags) {
+                  healthTags..clear()..addAll(tags);
+                },
+              ),
               const SizedBox(height: 16),
               _DiaryPhotoPicker(
                 initialBytes: photoBytes,
@@ -625,10 +765,12 @@ class _HomePageState extends State<HomePage> {
                   DiaryEntry(
                     title: title,
                     description: descriptionController.text.trim(),
-                    date: entry.date,
+                    date: diaryDate,
                     photoBase64:
                         photoBytes == null ? null : base64Encode(photoBytes!),
                     petId: selectedPetId,
+                    healthTags: healthTags.toList(),
+                    category: category,
                   ),
                 );
               },
@@ -636,7 +778,7 @@ class _HomePageState extends State<HomePage> {
             ),
           ],
         );
-      },
+      }),
     );
 
     titleController.dispose();
@@ -717,8 +859,16 @@ class _HomePageState extends State<HomePage> {
 
   Uint8List? _decodePhoto(String? photoBase64) {
     if (photoBase64 == null) return null;
+    final cached = _photoCache.remove(photoBase64);
+    if (cached != null) {
+      _photoCache[photoBase64] = cached;
+      return cached;
+    }
     try {
-      return base64Decode(photoBase64);
+      final bytes = base64Decode(photoBase64);
+      if (_photoCache.length >= 24) _photoCache.remove(_photoCache.keys.first);
+      _photoCache[photoBase64] = bytes;
+      return bytes;
     } on FormatException {
       return null;
     }
@@ -751,10 +901,27 @@ class _HomePageState extends State<HomePage> {
         leading: _entryLeading(entry),
         onTap: () => _editDiary(index),
         title: Text(entry.title),
-        subtitle: Text(
-          '${entry.date.month}/${entry.date.day}  ${entry.description}',
-          maxLines: 2,
-          overflow: TextOverflow.ellipsis,
+        subtitle: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '${entry.date.month}/${entry.date.day}  ${entry.description}',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
+            if (entry.healthTags.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Wrap(
+                  spacing: 5,
+                  runSpacing: 4,
+                  children: entry.healthTags.map((tag) => Chip(
+                    label: Text(tag, style: const TextStyle(fontSize: 12)),
+                    visualDensity: VisualDensity.compact,
+                  )).toList(),
+                ),
+              ),
+          ],
         ),
         trailing: PopupMenuButton<String>(
           tooltip: '日記選項',
@@ -1142,6 +1309,12 @@ class _HomePageState extends State<HomePage> {
         ),
         const SizedBox(height: 8),
         const Text('記錄這位毛孩的幸福時光和照片。'),
+        const SizedBox(height: 12),
+        OutlinedButton.icon(
+          onPressed: () => _showPetEditor(existing: pet),
+          icon: const Icon(Icons.edit_outlined),
+          label: const Text('編輯毛孩資料'),
+        ),
         const SizedBox(height: 16),
         FilledButton.icon(
           onPressed: () => _addDiary(pet: pet),
@@ -1172,7 +1345,16 @@ class _HomePageState extends State<HomePage> {
   }
 
   Widget _buildTimelinePage() {
-    final datedEntries = _entries.asMap().entries.toList()
+    final query = _timelineQuery.trim().toLowerCase();
+    final datedEntries = _entries.asMap().entries.where((item) {
+      final entry = item.value;
+      final date = _timelineDate;
+      return (_timelinePet == null || entry.petId == _timelinePet) &&
+          (_timelineCategory == null || entry.category == _timelineCategory) &&
+          (_timelineHealth == null || entry.healthTags.any((tag) => tag.startsWith(_timelineHealth!))) &&
+          (date == null || (entry.date.year == date.year && entry.date.month == date.month && entry.date.day == date.day)) &&
+          (query.isEmpty || '${entry.title} ${entry.description} ${entry.category} ${entry.healthTags.join(' ')}'.toLowerCase().contains(query));
+    }).toList()
       ..sort((a, b) => b.value.date.compareTo(a.value.date));
 
     return ListView(
@@ -1184,9 +1366,82 @@ class _HomePageState extends State<HomePage> {
         ),
         const SizedBox(height: 8),
         const Text('依日期回顧你和毛孩一起度過的時光。'),
-        const SizedBox(height: 18),
+        const SizedBox(height: 8),
+        FilledButton.icon(
+          icon: const Icon(Icons.medical_services_outlined),
+          label: const Text('產生就醫摘要'),
+          onPressed: () => Navigator.of(context).push<void>(
+            MaterialPageRoute(
+              builder: (_) => _VisitSummaryPage(
+                pets: List.of(_pets),
+                entries: List.of(_entries),
+                initialPetId: _timelinePet,
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(height: 14),
+        TextFormField(
+          initialValue: _timelineQuery,
+          decoration: const InputDecoration(
+            labelText: '搜尋日記',
+            prefixIcon: Icon(Icons.search),
+            border: OutlineInputBorder(),
+          ),
+          onChanged: (value) {
+            _timelineSearchTimer?.cancel();
+            _timelineSearchTimer = Timer(const Duration(milliseconds: 300), () {
+              if (mounted) setState(() => _timelineQuery = value);
+            });
+          },
+        ),
+        const SizedBox(height: 10),
+        DropdownButtonFormField<String>(
+          value: _timelinePet ?? '',
+          decoration: const InputDecoration(labelText: '毛孩'),
+          items: [
+            const DropdownMenuItem(value: '', child: Text('全部毛孩')),
+            ..._pets.map((pet) => DropdownMenuItem(value: pet.id, child: Text(pet.name))),
+          ],
+          onChanged: (value) => setState(() => _timelinePet = value == '' ? null : value),
+        ),
+        DropdownButtonFormField<String>(
+          value: _timelineCategory ?? '',
+          decoration: const InputDecoration(labelText: '生活分類'),
+          items: [
+            const DropdownMenuItem(value: '', child: Text('全部分類')),
+            ..._diaryCategories.map((category) => DropdownMenuItem(value: category, child: Text(category))),
+          ],
+          onChanged: (value) => setState(() => _timelineCategory = value == '' ? null : value),
+        ),
+        DropdownButtonFormField<String>(
+          value: _timelineHealth ?? '',
+          decoration: const InputDecoration(labelText: '健康觀察'),
+          items: [
+            const DropdownMenuItem(value: '', child: Text('全部狀況')),
+            ...['精神', '食慾', '飲水', '排泄', '活動量', '情緒', '皮膚', '眼睛', '耳朵', '步態']
+                .map((tag) => DropdownMenuItem(value: tag, child: Text(tag))),
+          ],
+          onChanged: (value) => setState(() => _timelineHealth = value == '' ? null : value),
+        ),
+        OutlinedButton.icon(
+          icon: const Icon(Icons.calendar_today_outlined),
+          label: Text(_timelineDate == null ? '選擇日期' : '${_timelineDate!.year}/${_timelineDate!.month}/${_timelineDate!.day}'),
+          onPressed: () async {
+            final date = await showDatePicker(
+              context: context,
+              initialDate: _timelineDate ?? DateTime.now(),
+              firstDate: DateTime(1900),
+              lastDate: DateTime.now().add(const Duration(days: 3650)),
+            );
+            if (date != null && mounted) setState(() => _timelineDate = date);
+          },
+        ),
+        if (_timelineDate != null)
+          TextButton(onPressed: () => setState(() => _timelineDate = null), child: const Text('清除日期')),
+        const SizedBox(height: 12),
         if (datedEntries.isEmpty)
-          _emptyDiaryCard()
+          _entries.isEmpty ? _emptyDiaryCard() : const Text('沒有符合條件的日記。')
         else
           ...datedEntries.map((item) => _diaryCard(item.key)),
       ],
@@ -1337,6 +1592,10 @@ class _HomePageState extends State<HomePage> {
       '不明植物與食物': '植物類',
     };
     String? categoryFor(String name) => hazardCategories[name];
+    final query = _poisonQuery.trim().toLowerCase();
+    final searchResults = hazards.where((hazard) =>
+        hazard.$1.toLowerCase().contains(query) ||
+        hazard.$2.toLowerCase().contains(query)).toList();
     return ListView(
       padding: const EdgeInsets.all(20),
       children: [
@@ -1360,13 +1619,34 @@ class _HomePageState extends State<HomePage> {
           )).toList(),
           onChanged: (species) {
             if (species != null) {
+              _poisonSearchTimer?.cancel();
               setState(() {
                 _poisonSpecies = species;
                 _poisonCategory = null;
+                _poisonQuery = '';
               });
             }
           },
         ),
+        if (_poisonCategory == null) ...[
+          const SizedBox(height: 12),
+          TextFormField(
+            key: ValueKey('poison-search-$_poisonSpecies'),
+            initialValue: _poisonQuery,
+            decoration: const InputDecoration(
+              labelText: '搜尋毒物',
+              hintText: '例如：巧克力、百合',
+              prefixIcon: Icon(Icons.search),
+              border: OutlineInputBorder(),
+            ),
+            onChanged: (value) {
+              _poisonSearchTimer?.cancel();
+              _poisonSearchTimer = Timer(const Duration(milliseconds: 300), () {
+                if (mounted) setState(() => _poisonQuery = value);
+              });
+            },
+          ),
+        ],
         const SizedBox(height: 16),
         Card(
           color: const Color(0xFFFFE8DC),
@@ -1391,7 +1671,7 @@ class _HomePageState extends State<HomePage> {
           ),
         ),
         const SizedBox(height: 12),
-        if (_poisonCategory == null)
+        if (_poisonCategory == null && query.isEmpty)
           ...categories.entries.map((category) => Card(
                 color: Colors.white,
                 child: ListTile(
@@ -1416,28 +1696,32 @@ class _HomePageState extends State<HomePage> {
               child: Text('此分類目前沒有收錄資料。若有疑慮請諮詢獸醫。'),
             ),
         ],
-        if (_poisonCategory != null)
-        ...hazards.where((h) => categoryFor(h.$1) == _poisonCategory).map(
+        if (query.isNotEmpty && _poisonCategory == null) ...[
+          Text('搜尋結果 ${searchResults.length} 項',
+              style: const TextStyle(fontWeight: FontWeight.bold)),
+          if (searchResults.isEmpty) const Text('找不到符合的毒物，請換個關鍵字。'),
+        ],
+        if (_poisonCategory != null || query.isNotEmpty)
+        ...( _poisonCategory == null
+            ? searchResults
+            : hazards.where((h) => categoryFor(h.$1) == _poisonCategory)).map(
           (hazard) => Card(
             color: Colors.white,
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Icon(hazard.$3, color: const Color(0xFF9B563E)),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(hazard.$1, style: const TextStyle(fontWeight: FontWeight.bold)),
-                        const SizedBox(height: 4),
-                        Text(hazard.$2),
-                      ],
-                    ),
+            child: ListTile(
+              leading: Icon(hazard.$3, color: const Color(0xFF9B563E)),
+              title: Text(hazard.$1, style: const TextStyle(fontWeight: FontWeight.bold)),
+              subtitle: const Text('點選查看風險與處理提醒'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => Navigator.of(context).push<void>(
+                MaterialPageRoute(
+                  builder: (_) => _PoisonDetailPage(
+                    species: _poisonSpecies,
+                    category: categoryFor(hazard.$1) ?? '其他',
+                    name: hazard.$1,
+                    risk: hazard.$2,
+                    icon: hazard.$3,
                   ),
-                ],
+                ),
               ),
             ),
           ),
@@ -1551,16 +1835,13 @@ class _HomePageState extends State<HomePage> {
                 )
               : _activePet != null
                   ? _buildPetDiaryPage(_activePet!)
-                  : IndexedStack(
-                      index: _selectedIndex,
-                      children: [
-                        _buildHomePage(),
-                        _buildTimelinePage(),
-                        _buildCareTasksPage(),
-                        _buildPoisonInfoPage(),
-                        _buildPetProfilePage(),
-                      ],
-                    ),
+                  : switch (_selectedIndex) {
+                      0 => _buildHomePage(),
+                      1 => _buildTimelinePage(),
+                      2 => _buildCareTasksPage(),
+                      3 => _buildPoisonInfoPage(),
+                      _ => _buildPetProfilePage(),
+                    },
       bottomNavigationBar: NavigationBar(
         selectedIndex: _selectedIndex,
         onDestinationSelected: (index) {
@@ -1595,6 +1876,400 @@ class _HomePageState extends State<HomePage> {
             selectedIcon: Icon(Icons.pets),
             label: '毛孩',
           ),
+        ],
+      ),
+    );
+  }
+}
+
+class _VisitSummaryPage extends StatefulWidget {
+  const _VisitSummaryPage({
+    required this.pets,
+    required this.entries,
+    this.initialPetId,
+  });
+
+  final List<PetProfile> pets;
+  final List<DiaryEntry> entries;
+  final String? initialPetId;
+
+  @override
+  State<_VisitSummaryPage> createState() => _VisitSummaryPageState();
+}
+
+class _VisitSummaryPageState extends State<_VisitSummaryPage> {
+  late String? petId = widget.pets.any((pet) => pet.id == widget.initialPetId)
+      ? widget.initialPetId
+      : null;
+  DateTimeRange range = DateTimeRange(
+    start: DateTime.now().subtract(const Duration(days: 6)),
+    end: DateTime.now(),
+  );
+  String? editedSummary;
+
+  String formatDate(DateTime date) => '${date.year}/${date.month}/${date.day}';
+
+  String get petName {
+    for (final pet in widget.pets) {
+      if (pet.id == petId) return pet.name;
+    }
+    return '未指定毛孩';
+  }
+
+  List<DiaryEntry> get records {
+    final start = DateTime(range.start.year, range.start.month, range.start.day);
+    final end = DateTime(range.end.year, range.end.month, range.end.day + 1);
+    return widget.entries.where((entry) =>
+        petId != null && entry.petId == petId &&
+        !entry.date.isBefore(start) && entry.date.isBefore(end)).toList()
+      ..sort((a, b) => a.date.compareTo(b.date));
+  }
+
+  String get summary {
+    final lines = <String>[
+      '就醫紀錄摘要',
+      '毛孩：$petName',
+      '期間：${formatDate(range.start)} 至 ${formatDate(range.end)}',
+      '',
+      for (final entry in records) ...[
+        '${formatDate(entry.date)}　${entry.title}',
+        '分類：${entry.category}',
+        if (entry.description.isNotEmpty) '觀察描述：${entry.description}',
+        if (entry.healthTags.isNotEmpty) '健康狀況：${entry.healthTags.join('、')}',
+        '',
+      ],
+      '以上為飼主已記錄的觀察，供獸醫參考。',
+    ];
+    return lines.join('\n');
+  }
+
+  Future<void> chooseRange() async {
+    final picked = await showDateRangePicker(
+      context: context,
+      firstDate: DateTime(1900),
+      lastDate: DateTime.now(),
+      initialDateRange: range,
+    );
+    if (picked != null && mounted) {
+      setState(() {
+        range = picked;
+        editedSummary = null;
+      });
+    }
+  }
+
+  Future<void> editSummary() async {
+    final controller = TextEditingController(text: editedSummary ?? summary);
+    final result = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        scrollable: true,
+        title: const Text('編輯就醫摘要'),
+        content: TextField(
+          controller: controller,
+          minLines: 6,
+          maxLines: 14,
+          decoration: const InputDecoration(border: OutlineInputBorder()),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('取消')),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, controller.text.trim()),
+            child: const Text('套用修改'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (result != null && result.isNotEmpty && mounted) {
+      setState(() => editedSummary = result);
+    }
+  }
+
+  Future<void> copySummary() async {
+    await Clipboard.setData(ClipboardData(text: editedSummary ?? summary));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('就醫摘要已複製。')),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final matches = records;
+    return Scaffold(
+      appBar: AppBar(title: const Text('就醫摘要')),
+      body: ListView(
+        padding: const EdgeInsets.all(20),
+        children: [
+          const Text('選擇毛孩與日期範圍，整理已記錄的日記與健康觀察。'),
+          const SizedBox(height: 16),
+          if (widget.pets.isNotEmpty)
+          DropdownButtonFormField<String>(
+            value: petId,
+            decoration: const InputDecoration(
+              labelText: '毛孩',
+              border: OutlineInputBorder(),
+            ),
+            items: widget.pets.map((pet) => DropdownMenuItem(
+              value: pet.id,
+              child: Text(pet.name),
+            )).toList(),
+            onChanged: (value) => setState(() {
+              petId = value;
+              editedSummary = null;
+            }),
+          ),
+          const SizedBox(height: 12),
+          OutlinedButton.icon(
+            onPressed: chooseRange,
+            icon: const Icon(Icons.date_range),
+            label: Text('${formatDate(range.start)} 至 ${formatDate(range.end)}'),
+          ),
+          const SizedBox(height: 20),
+          Text('摘要預覽 · ${matches.length} 筆紀錄',
+              style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+          const SizedBox(height: 8),
+          if (widget.pets.isEmpty)
+            const Text('請先新增毛孩資料。')
+          else if (petId == null)
+            const Text('請選擇要整理的毛孩。')
+          else if (matches.isEmpty)
+            const Text('此期間沒有該毛孩的日記，請調整日期範圍。')
+          else ...[
+            Card(
+              color: Colors.white,
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: SelectableText(editedSummary ?? summary, style: const TextStyle(height: 1.5)),
+              ),
+            ),
+            const SizedBox(height: 12),
+            OutlinedButton.icon(
+              onPressed: editSummary,
+              icon: const Icon(Icons.edit_outlined),
+              label: const Text('編輯摘要'),
+            ),
+            FilledButton.icon(
+              onPressed: copySummary,
+              icon: const Icon(Icons.copy),
+              label: const Text('複製摘要'),
+            ),
+          ],
+          const SizedBox(height: 12),
+          const Text('摘要供就醫溝通參考，實際健康狀況請由獸醫評估。',
+              style: TextStyle(fontSize: 12)),
+        ],
+      ),
+    );
+  }
+}
+
+class _DiaryDraftButton extends StatelessWidget {
+  const _DiaryDraftButton({required this.controller});
+
+  final TextEditingController controller;
+
+  String _organize(String input) {
+    final parts = input.trim().split(RegExp(r'[\n。！？!?；;]+'))
+        .map((part) => part.trim())
+        .where((part) => part.isNotEmpty)
+        .toList();
+    return parts.map((part) => '$part。').join('\n');
+  }
+
+  Future<void> _preview(BuildContext context) async {
+    final original = controller.text.trim();
+    if (original.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('請先輸入日記內容。')),
+      );
+      return;
+    }
+    final draft = TextEditingController(text: _organize(original));
+    final result = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        scrollable: true,
+        title: const Text('確認整理草稿'),
+        content: TextField(
+          controller: draft,
+          minLines: 4,
+          maxLines: 8,
+          decoration: const InputDecoration(
+            labelText: '可直接修改草稿',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('取消')),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, draft.text.trim()),
+            child: const Text('套用草稿'),
+          ),
+        ],
+      ),
+    );
+    draft.dispose();
+    if (result != null && context.mounted) {
+      controller.text = result;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Align(
+      alignment: Alignment.centerRight,
+      child: TextButton.icon(
+        onPressed: () => _preview(context),
+        icon: const Icon(Icons.auto_fix_high_outlined),
+        label: const Text('整理文字草稿'),
+      ),
+    );
+  }
+}
+
+class _HealthTagPicker extends StatefulWidget {
+  const _HealthTagPicker({required this.selected, required this.onChanged});
+
+  final Set<String> selected;
+  final ValueChanged<Set<String>> onChanged;
+
+  @override
+  State<_HealthTagPicker> createState() => _HealthTagPickerState();
+}
+
+class _HealthTagPickerState extends State<_HealthTagPicker> {
+  static const conditions = <String, List<String>>{
+    '精神': ['良好', '普通', '不佳', '嗜睡'],
+    '食慾': ['良好', '普通', '減少', '不吃'],
+    '飲水': ['正常', '增加', '減少', '不喝'],
+    '排泄': ['正常', '軟便', '腹瀉', '便祕', '排尿異常'],
+    '活動量': ['正常', '增加', '減少'],
+    '情緒': ['愉快', '平靜', '焦躁', '退縮'],
+    '皮膚': ['正常', '搔癢', '紅腫', '掉毛'],
+    '眼睛': ['正常', '流淚', '分泌物增加'],
+    '耳朵': ['正常', '搔抓', '異味'],
+    '步態': ['正常', '跛行', '活動困難'],
+  };
+
+  String? currentValue(String condition) {
+    for (final tag in widget.selected) {
+      if (tag.startsWith('$condition：')) return tag.substring(condition.length + 1);
+    }
+    return null;
+  }
+
+  void selectCondition(String condition, String value) {
+    final next = Set<String>.of(widget.selected)
+      ..removeWhere((tag) => tag.startsWith('$condition：') || tag == condition);
+    if (currentValue(condition) != value) next.add('$condition：$value');
+    widget.onChanged(next);
+    setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text('健康狀況紀錄', style: TextStyle(fontWeight: FontWeight.bold)),
+        const Text('依今天的觀察選擇狀況，可略過未觀察的項目。',
+            style: TextStyle(fontSize: 12)),
+        for (final condition in conditions.entries) ...[
+          const SizedBox(height: 10),
+          Text(condition.key, style: const TextStyle(fontWeight: FontWeight.w600)),
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            children: condition.value.map((value) => ChoiceChip(
+              label: Text(value),
+              selected: currentValue(condition.key) == value,
+              onSelected: (_) => selectCondition(condition.key, value),
+            )).toList(),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+class _PoisonDetailPage extends StatelessWidget {
+  const _PoisonDetailPage({
+    required this.species,
+    required this.category,
+    required this.name,
+    required this.risk,
+    required this.icon,
+  });
+
+  final String species;
+  final String category;
+  final String name;
+  final String risk;
+  final IconData icon;
+
+  String get prevention => switch (category) {
+        '植物類' => '確認植物名稱，將植物與花瓶水放在寵物接觸不到的地方。',
+        '食物類' => '將食物與零食收好，避免寵物翻找或誤食。',
+        '環境類' => '依產品標示使用並妥善收納，避免寵物接觸或吸入。',
+        '藥物類' => '將藥品收好，只依獸醫指示使用適合該寵物的藥品。',
+        _ => '避免寵物再次接觸可疑物品。',
+      };
+
+  Widget section(String title, String body, IconData sectionIcon) {
+    return Card(
+      color: Colors.white,
+      child: Padding(
+        padding: const EdgeInsets.all(18),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(sectionIcon, color: const Color(0xFF9B563E)),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(title, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
+                  const SizedBox(height: 6),
+                  Text(body, style: const TextStyle(height: 1.5)),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('毒物詳細資訊')),
+      body: ListView(
+        padding: const EdgeInsets.all(20),
+        children: [
+          Icon(icon, size: 48, color: const Color(0xFF9B563E)),
+          const SizedBox(height: 8),
+          Text(name, style: const TextStyle(fontSize: 26, fontWeight: FontWeight.bold)),
+          Text('$species · $category', style: const TextStyle(color: Colors.black54)),
+          const SizedBox(height: 16),
+          section('可能風險', risk, Icons.warning_amber_rounded),
+          section('預防方式', prevention, Icons.shield_outlined),
+          section(
+            '疑似接觸時',
+            '立即聯絡獸醫或動物急診。記下接觸時間、可能的量、寵物體重及症狀，並保留包裝或照片。未經獸醫指示請勿自行催吐或餵藥。',
+            Icons.local_hospital_outlined,
+          ),
+          const SizedBox(height: 12),
+          const Text('資料參考', style: TextStyle(fontWeight: FontWeight.bold)),
+          const SelectableText(
+            'FDA 寵物危險物品清單\nhttps://www.fda.gov/animal-veterinary/animal-health-literacy/potentially-dangerous-items-your-pet\n\nASPCA 疑似中毒處理建議\nhttps://www.aspca.org/news/what-do-if-your-pet-poisoned',
+            style: TextStyle(fontSize: 12, color: Colors.black54),
+          ),
+          const SizedBox(height: 8),
+          const Text('此資訊供一般參考，實際風險由獸醫評估。', style: TextStyle(fontSize: 12)),
         ],
       ),
     );
