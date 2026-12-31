@@ -8,6 +8,11 @@ import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+String _weekdayLabel(DateTime date) {
+  const names = ['星期一', '星期二', '星期三', '星期四', '星期五', '星期六', '星期日'];
+  return names[date.weekday - 1];
+}
+
 void main() {
   runApp(const PetDiaryApp());
 }
@@ -109,23 +114,105 @@ class PetProfile {
       );
 }
 
+class _CareNumberField extends StatelessWidget {
+  const _CareNumberField({required this.label, required this.initial,
+    required this.max, required this.onChanged});
+
+  final String label;
+  final int initial;
+  final int max;
+  final ValueChanged<int> onChanged;
+
+  @override
+  Widget build(BuildContext context) => TextFormField(
+    key: ValueKey(label),
+    initialValue: initial.toString(),
+    keyboardType: TextInputType.number,
+    decoration: InputDecoration(labelText: label),
+    validator: (text) {
+      final value = int.tryParse(text ?? '');
+      return value == null || value < 1 || value > max ? '請輸入 1 至 $max 的整數' : null;
+    },
+    onChanged: (text) {
+      final value = int.tryParse(text);
+      if (value != null && value >= 1 && value <= max) onChanged(value);
+    },
+  );
+}
+
 class _CareTask {
-  _CareTask({required this.title, required this.dueAt, this.done = false});
+  _CareTask({required this.title, required this.dueAt, this.done = false,
+    this.seriesId, this.repeatUnit = 'none', this.repeatInterval = 1,
+    this.timesPerDay = 1, this.spacingHours = 8, this.anchorAt,
+    this.occurrence = 0, this.petId});
 
   final String title;
   final DateTime dueAt;
   bool done;
+  final String? seriesId;
+  final String repeatUnit;
+  final int repeatInterval;
+  final int timesPerDay;
+  final int spacingHours;
+  final DateTime? anchorAt;
+  final int occurrence;
+  final String? petId;
+
+  _CareTask? nextOccurrence() {
+    if (repeatUnit == 'none' || seriesId == null) return null;
+    final anchor = anchorAt ?? dueAt;
+    final next = occurrence + 1;
+    DateTime nextDate;
+    if (repeatUnit == 'hours') {
+      nextDate = anchor.add(Duration(hours: next * repeatInterval));
+    } else {
+      final count = timesPerDay.clamp(1, 24).toInt();
+      final cycle = next ~/ count;
+      final slot = next % count;
+      final days = cycle * repeatInterval * (repeatUnit == 'weeks' ? 7 : 1);
+      nextDate = DateTime(anchor.year, anchor.month, anchor.day + days,
+          anchor.hour + slot * spacingHours, anchor.minute);
+    }
+    return _CareTask(title: title, dueAt: nextDate, seriesId: seriesId,
+      repeatUnit: repeatUnit, repeatInterval: repeatInterval,
+      timesPerDay: timesPerDay, spacingHours: spacingHours,
+      anchorAt: anchor, occurrence: next, petId: petId);
+  }
+
+  String get repeatLabel {
+    if (repeatUnit == 'none') return '不重複';
+    if (repeatUnit == 'hours') return '每 $repeatInterval 小時';
+    final unit = repeatUnit == 'weeks' ? '週' : '天';
+    return '每 $repeatInterval $unit，排程日 $timesPerDay 次'
+        '${timesPerDay > 1 ? '，間隔 $spacingHours 小時' : ''}';
+  }
 
   Map<String, dynamic> toJson() => {
         'title': title,
         'dueAt': dueAt.toIso8601String(),
         'done': done,
+        'seriesId': seriesId,
+        'repeatUnit': repeatUnit,
+        'repeatInterval': repeatInterval,
+        'timesPerDay': timesPerDay,
+        'spacingHours': spacingHours,
+        'anchorAt': anchorAt?.toIso8601String(),
+        'occurrence': occurrence,
+        'petId': petId,
       };
 
   factory _CareTask.fromJson(Map<String, dynamic> json) => _CareTask(
         title: json['title'] as String,
         dueAt: DateTime.parse(json['dueAt'] as String),
         done: json['done'] as bool? ?? false,
+        seriesId: json['seriesId'] as String?,
+        repeatUnit: json['repeatUnit'] as String? ?? 'none',
+        repeatInterval: json['repeatInterval'] as int? ?? 1,
+        timesPerDay: json['timesPerDay'] as int? ?? 1,
+        spacingHours: json['spacingHours'] as int? ?? 8,
+        anchorAt: DateTime.tryParse(json['anchorAt'] as String? ?? ''),
+        occurrence: json['occurrence'] as int? ?? 0,
+        petId: json['petId'] as String?,
       );
 }
 
@@ -154,6 +241,7 @@ class _HomePageState extends State<HomePage> {
   final Map<String, Uint8List> _photoCache = {};
   String _timelineQuery = '';
   String? _timelinePet;
+  String? _carePetFilter;
   String? _timelineCategory;
   String? _timelineHealth;
   DateTime? _timelineDate;
@@ -272,15 +360,27 @@ class _HomePageState extends State<HomePage> {
     await _prefs.setString('care_tasks', data);
   }
 
-  Future<void> _addCareTask() async {
-    final titleController = TextEditingController();
-    var dueAt = DateTime.now().add(const Duration(days: 1));
+  Future<void> _addCareTask() => _showCareTaskEditor();
+
+  Future<void> _showCareTaskEditor({_CareTask? existing}) async {
+    final titleController = TextEditingController(text: existing?.title ?? '');
+    var dueAt = existing?.dueAt ?? DateTime.now().add(const Duration(days: 1));
+    var repeatUnit = existing?.repeatUnit ?? 'none';
+    var repeatInterval = existing?.repeatInterval ?? 1;
+    var timesPerDay = existing?.timesPerDay ?? 1;
+    var spacingHours = existing?.spacingHours ?? 8;
+    String? selectedPetId = existing?.petId;
+    String? scheduleError;
+    final scheduleFormKey = GlobalKey<FormState>();
     final task = await showDialog<_CareTask>(
       context: context,
       builder: (dialogContext) => StatefulBuilder(
         builder: (context, setDialogState) => AlertDialog(
-          title: const Text('新增照護提醒'),
-          content: Column(
+          scrollable: true,
+          title: Text(existing == null ? '新增照護提醒' : '編輯照護提醒'),
+          content: Form(
+            key: scheduleFormKey,
+            child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
               TextField(
@@ -290,6 +390,16 @@ class _HomePageState extends State<HomePage> {
                   labelText: '待辦事項',
                   hintText: '例如：餵藥、梳毛、回診',
                 ),
+              ),
+              const SizedBox(height: 12),
+              DropdownButtonFormField<String>(
+                value: selectedPetId ?? '',
+                decoration: const InputDecoration(labelText: '所屬毛孩'),
+                items: [
+                  const DropdownMenuItem(value: '', child: Text('未指定毛孩')),
+                  ..._pets.map((pet) => DropdownMenuItem(value: pet.id, child: Text(pet.name))),
+                ],
+                onChanged: (value) => setDialogState(() => selectedPetId = value == '' ? null : value),
               ),
               const SizedBox(height: 12),
               OutlinedButton.icon(
@@ -320,10 +430,51 @@ class _HomePageState extends State<HomePage> {
                 },
                 icon: const Icon(Icons.calendar_month_outlined),
                 label: Text(
-                  '${dueAt.month}/${dueAt.day}  ${dueAt.hour.toString().padLeft(2, '0')}:${dueAt.minute.toString().padLeft(2, '0')}',
+                  '${dueAt.year}/${dueAt.month}/${dueAt.day} ${_weekdayLabel(dueAt)}  ${dueAt.hour.toString().padLeft(2, '0')}:${dueAt.minute.toString().padLeft(2, '0')}',
                 ),
               ),
+              const SizedBox(height: 12),
+              DropdownButtonFormField<String>(
+                value: repeatUnit,
+                decoration: const InputDecoration(labelText: '重複週期'),
+                items: const [
+                  DropdownMenuItem(value: 'none', child: Text('不重複')),
+                  DropdownMenuItem(value: 'days', child: Text('按天')),
+                  DropdownMenuItem(value: 'weeks', child: Text('按週（依起始星期）')),
+                  DropdownMenuItem(value: 'hours', child: Text('每隔幾小時')),
+                ],
+                onChanged: (value) => setDialogState(() {
+                  repeatUnit = value ?? 'none';
+                  scheduleError = null;
+                }),
+              ),
+              if (repeatUnit != 'none') ...[
+                const SizedBox(height: 10),
+                _CareNumberField(
+                  label: repeatUnit == 'hours' ? '間隔小時' : repeatUnit == 'weeks' ? '間隔週數' : '間隔天數',
+                  initial: repeatInterval, max: repeatUnit == 'hours' ? 8760 : 365,
+                  onChanged: (value) => repeatInterval = value,
+                ),
+                if (repeatUnit != 'hours') ...[
+                  const SizedBox(height: 10),
+                  _CareNumberField(label: '每個排程日幾次', initial: timesPerDay, max: 24,
+                  onChanged: (value) => setDialogState(() {
+                    timesPerDay = value;
+                    scheduleError = null;
+                  })),
+                  if (timesPerDay > 1) ...[
+                    const SizedBox(height: 10),
+                    _CareNumberField(label: '每次間隔小時', initial: spacingHours, max: 23,
+                      onChanged: (value) => spacingHours = value),
+                  ],
+                  const SizedBox(height: 6),
+                  const Text('以選擇的日期時間為第一次，之後依間隔安排。', style: TextStyle(fontSize: 12)),
+                ],
+                if (scheduleError != null) Text(scheduleError!,
+                  style: TextStyle(color: Theme.of(context).colorScheme.error)),
+              ],
             ],
+          ),
           ),
           actions: [
             TextButton(
@@ -334,12 +485,22 @@ class _HomePageState extends State<HomePage> {
               onPressed: () {
                 final title = titleController.text.trim();
                 if (title.isEmpty) return;
+                if (!(scheduleFormKey.currentState?.validate() ?? false)) return;
+                if (repeatUnit != 'none' && repeatUnit != 'hours' &&
+                    dueAt.hour + (timesPerDay - 1) * spacingHours >= 24) {
+                  setDialogState(() => scheduleError = '每日次數與間隔須在當天午夜前完成。');
+                  return;
+                }
                 Navigator.pop(
                   dialogContext,
-                  _CareTask(title: title, dueAt: dueAt),
+                  _CareTask(title: title, dueAt: dueAt,
+                    seriesId: repeatUnit == 'none' ? null : DateTime.now().microsecondsSinceEpoch.toString(),
+                    repeatUnit: repeatUnit, repeatInterval: repeatInterval,
+                    timesPerDay: timesPerDay, spacingHours: spacingHours, anchorAt: dueAt,
+                    petId: selectedPetId, done: existing?.done ?? false),
                 );
               },
-              child: const Text('新增'),
+              child: Text(existing == null ? '新增' : '儲存'),
             ),
           ],
         ),
@@ -347,12 +508,35 @@ class _HomePageState extends State<HomePage> {
     );
     titleController.dispose();
     if (task == null || !mounted) return;
-    setState(() => _careTasks.add(task));
+    setState(() {
+      if (existing == null) {
+        _careTasks.add(task);
+      } else {
+        final index = _careTasks.indexOf(existing);
+        if (index < 0) return;
+        // Keep completed history and replace any pending next occurrence.
+        if (existing.seriesId != null && !existing.done) {
+          _careTasks.removeWhere((item) => item != existing && !item.done &&
+              item.seriesId == existing.seriesId && item.occurrence > existing.occurrence);
+        }
+        final currentIndex = _careTasks.indexOf(existing);
+        _careTasks[currentIndex] = task;
+      }
+    });
     await _saveCareTasks();
   }
 
   Future<void> _toggleCareTask(_CareTask task, bool? checked) async {
-    setState(() => task.done = checked ?? false);
+    setState(() {
+      task.done = checked ?? false;
+      if (task.done) {
+        final next = task.nextOccurrence();
+        if (next != null && !_careTasks.any((item) =>
+            item.seriesId == next.seriesId && item.occurrence == next.occurrence)) {
+          _careTasks.add(next);
+        }
+      }
+    });
     try {
       await _saveCareTasks();
     } catch (error) {
@@ -523,15 +707,20 @@ class _HomePageState extends State<HomePage> {
                 ),
               ),
               const SizedBox(height: 12),
-              TextField(
+              SizedBox(
+                width: 560,
+                child: TextField(
                 controller: descriptionController,
-                maxLines: 3,
+                keyboardType: TextInputType.multiline,
+                textInputAction: TextInputAction.newline,
+                minLines: 3,
+                maxLines: 8,
                 decoration: const InputDecoration(
                   labelText: '日記內容',
                   hintText: '記下今天和毛孩的小故事',
                   alignLabelWithHint: true,
                 ),
-              ),
+              )),
               _DiaryDraftButton(controller: descriptionController),
               if (pet == null && _pets.isNotEmpty) ...[
                 const SizedBox(height: 12),
@@ -553,10 +742,25 @@ class _HomePageState extends State<HomePage> {
                   onChanged: (value) => selectedPetId = value,
                 ),
               ],
+              const SizedBox(height: 12),
+              DropdownButtonFormField<String>(
+                value: category,
+                decoration: const InputDecoration(labelText: '生活分類'),
+                items: _diaryCategories.map((item) => DropdownMenuItem(
+                  value: item, child: Text(item),
+                )).toList(),
+                onChanged: (value) {
+                  if (value != null) setDialogState(() => category = value);
+                },
+              ),
               const SizedBox(height: 16),
+              Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
               OutlinedButton.icon(
                 icon: const Icon(Icons.calendar_today_outlined),
-                label: Text('日記日期 ${diaryDate.year}/${diaryDate.month}/${diaryDate.day}'),
+                label: Text('日記日期 ${diaryDate.year}/${diaryDate.month}/${diaryDate.day} ${_weekdayLabel(diaryDate)}'),
                 onPressed: () async {
                   final date = await showDatePicker(
                     context: dialogContext,
@@ -569,15 +773,12 @@ class _HomePageState extends State<HomePage> {
                   }
                 },
               ),
-              DropdownButtonFormField<String>(
-                value: category,
-                decoration: const InputDecoration(labelText: '生活分類'),
-                items: _diaryCategories.map((item) => DropdownMenuItem(
-                  value: item, child: Text(item),
-                )).toList(),
-                onChanged: (value) {
-                  if (value != null) setDialogState(() => category = value);
-                },
+              const SizedBox(height: 8),
+              _DiaryPhotoPicker(
+                centered: true,
+                onChanged: (bytes) => photoBytes = bytes,
+              ),
+                ],
               ),
               const SizedBox(height: 16),
               _HealthTagPicker(
@@ -585,10 +786,6 @@ class _HomePageState extends State<HomePage> {
                 onChanged: (tags) {
                   healthTags..clear()..addAll(tags);
                 },
-              ),
-              const SizedBox(height: 16),
-              _DiaryPhotoPicker(
-                onChanged: (bytes) => photoBytes = bytes,
               ),
             ],
           ),
@@ -680,15 +877,20 @@ class _HomePageState extends State<HomePage> {
                 ),
               ),
               const SizedBox(height: 12),
-              TextField(
+              SizedBox(
+                width: 560,
+                child: TextField(
                 controller: descriptionController,
-                maxLines: 3,
+                keyboardType: TextInputType.multiline,
+                textInputAction: TextInputAction.newline,
+                minLines: 3,
+                maxLines: 8,
                 decoration: const InputDecoration(
                   labelText: '日記內容',
                   hintText: '記下今天和毛孩的小故事',
                   alignLabelWithHint: true,
                 ),
-              ),
+              )),
               _DiaryDraftButton(controller: descriptionController),
               if (_pets.isNotEmpty) ...[
                 const SizedBox(height: 12),
@@ -710,10 +912,25 @@ class _HomePageState extends State<HomePage> {
                   onChanged: (value) => selectedPetId = value,
                 ),
               ],
+              const SizedBox(height: 12),
+              DropdownButtonFormField<String>(
+                value: _diaryCategories.contains(category) ? category : '未分類',
+                decoration: const InputDecoration(labelText: '生活分類'),
+                items: _diaryCategories.map((item) => DropdownMenuItem(
+                  value: item, child: Text(item),
+                )).toList(),
+                onChanged: (value) {
+                  if (value != null) setDialogState(() => category = value);
+                },
+              ),
               const SizedBox(height: 16),
+              Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
               OutlinedButton.icon(
                 icon: const Icon(Icons.calendar_today_outlined),
-                label: Text('日記日期 ${diaryDate.year}/${diaryDate.month}/${diaryDate.day}'),
+                label: Text('日記日期 ${diaryDate.year}/${diaryDate.month}/${diaryDate.day} ${_weekdayLabel(diaryDate)}'),
                 onPressed: () async {
                   final date = await showDatePicker(
                     context: dialogContext,
@@ -726,15 +943,13 @@ class _HomePageState extends State<HomePage> {
                   }
                 },
               ),
-              DropdownButtonFormField<String>(
-                value: _diaryCategories.contains(category) ? category : '未分類',
-                decoration: const InputDecoration(labelText: '生活分類'),
-                items: _diaryCategories.map((item) => DropdownMenuItem(
-                  value: item, child: Text(item),
-                )).toList(),
-                onChanged: (value) {
-                  if (value != null) setDialogState(() => category = value);
-                },
+              const SizedBox(height: 8),
+              _DiaryPhotoPicker(
+                centered: true,
+                initialBytes: photoBytes,
+                onChanged: (bytes) => photoBytes = bytes,
+              ),
+                ],
               ),
               const SizedBox(height: 16),
               _HealthTagPicker(
@@ -742,11 +957,6 @@ class _HomePageState extends State<HomePage> {
                 onChanged: (tags) {
                   healthTags..clear()..addAll(tags);
                 },
-              ),
-              const SizedBox(height: 16),
-              _DiaryPhotoPicker(
-                initialBytes: photoBytes,
-                onChanged: (bytes) => photoBytes = bytes,
               ),
             ],
           ),
@@ -893,19 +1103,63 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  Widget _diaryCard(int index) {
+  String _entryPetName(DiaryEntry entry) {
+    for (final pet in _pets) {
+      if (pet.id == entry.petId) return pet.name;
+    }
+    return '未指定毛孩';
+  }
+
+  Widget _diaryCard(int index, {bool showPetName = false}) {
     final entry = _entries[index];
     return Card(
       color: Colors.white,
-      child: ListTile(
-        leading: _entryLeading(entry),
+      child: InkWell(
         onTap: () => _editDiary(index),
-        title: Text(entry.title),
-        subtitle: Column(
+        borderRadius: BorderRadius.circular(12),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  if (showPetName) ...[
+                    Container(
+                      constraints: const BoxConstraints(maxWidth: 90),
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: const Color(0xFFE3EAE0),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(Icons.pets, size: 14, color: Color(0xFF526951)),
+                          const SizedBox(width: 4),
+                          Flexible(child: Text(_entryPetName(entry),
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600,
+                              color: Color(0xFF526951)))),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                  ],
+                  _entryLeading(entry),
+                ],
+              ),
+              const SizedBox(width: 12),
+              Expanded(child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            Text(entry.title, style: Theme.of(context).textTheme.titleMedium?.copyWith(
+              fontSize: 18, fontWeight: FontWeight.bold,
+            )),
             Text(
-              '${entry.date.month}/${entry.date.day}  ${entry.description}',
+              '${entry.date.month}/${entry.date.day} ${_weekdayLabel(entry.date)}  ${entry.description}',
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
             ),
@@ -922,8 +1176,8 @@ class _HomePageState extends State<HomePage> {
                 ),
               ),
           ],
-        ),
-        trailing: PopupMenuButton<String>(
+              )),
+              PopupMenuButton<String>(
           tooltip: '日記選項',
           onSelected: (action) {
             if (action == 'edit') {
@@ -936,6 +1190,9 @@ class _HomePageState extends State<HomePage> {
             PopupMenuItem(value: 'edit', child: Text('編輯')),
             PopupMenuItem(value: 'delete', child: Text('刪除')),
           ],
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -1298,7 +1555,10 @@ class _HomePageState extends State<HomePage> {
     final petEntries = _entries.asMap().entries
         .where((item) => item.value.petId == pet.id)
         .toList()
-      ..sort((a, b) => b.value.date.compareTo(a.value.date));
+      ..sort((a, b) {
+        final byDate = b.value.date.compareTo(a.value.date);
+        return byDate != 0 ? byDate : b.key.compareTo(a.key);
+      });
 
     return ListView(
       padding: const EdgeInsets.all(20),
@@ -1355,7 +1615,10 @@ class _HomePageState extends State<HomePage> {
           (date == null || (entry.date.year == date.year && entry.date.month == date.month && entry.date.day == date.day)) &&
           (query.isEmpty || '${entry.title} ${entry.description} ${entry.category} ${entry.healthTags.join(' ')}'.toLowerCase().contains(query));
     }).toList()
-      ..sort((a, b) => b.value.date.compareTo(a.value.date));
+      ..sort((a, b) {
+        final byDate = b.value.date.compareTo(a.value.date);
+        return byDate != 0 ? byDate : b.key.compareTo(a.key);
+      });
 
     return ListView(
       padding: const EdgeInsets.all(20),
@@ -1369,7 +1632,7 @@ class _HomePageState extends State<HomePage> {
         const SizedBox(height: 8),
         FilledButton.icon(
           icon: const Icon(Icons.medical_services_outlined),
-          label: const Text('產生就醫摘要'),
+          label: const Text('產生期間摘要'),
           onPressed: () => Navigator.of(context).push<void>(
             MaterialPageRoute(
               builder: (_) => _VisitSummaryPage(
@@ -1443,13 +1706,20 @@ class _HomePageState extends State<HomePage> {
         if (datedEntries.isEmpty)
           _entries.isEmpty ? _emptyDiaryCard() : const Text('沒有符合條件的日記。')
         else
-          ...datedEntries.map((item) => _diaryCard(item.key)),
+          for (var i = 0; i < datedEntries.length; i++) ...[
+            if (i == 0 || !DateUtils.isSameDay(
+              datedEntries[i - 1].value.date, datedEntries[i].value.date,
+            ))
+              _TimelineDateDivider(date: datedEntries[i].value.date),
+            _diaryCard(datedEntries[i].key, showPetName: _timelinePet == null),
+          ],
       ],
     );
   }
 
   Widget _buildCareTasksPage() {
-    final sortedTasks = [..._careTasks]
+    final sortedTasks = _careTasks.where((task) =>
+        _carePetFilter == null || task.petId == _carePetFilter).toList()
       ..sort((a, b) => a.dueAt.compareTo(b.dueAt));
     return ListView(
       padding: const EdgeInsets.all(20),
@@ -1469,6 +1739,16 @@ class _HomePageState extends State<HomePage> {
           ],
         ),
         const Text('安排餵藥、梳毛、回診等照護事項。'),
+        const SizedBox(height: 12),
+        DropdownButtonFormField<String>(
+          value: _carePetFilter ?? '',
+          decoration: const InputDecoration(labelText: '篩選毛孩'),
+          items: [
+            const DropdownMenuItem(value: '', child: Text('全部毛孩')),
+            ..._pets.map((pet) => DropdownMenuItem(value: pet.id, child: Text(pet.name))),
+          ],
+          onChanged: (value) => setState(() => _carePetFilter = value == '' ? null : value),
+        ),
         const SizedBox(height: 16),
         if (sortedTasks.isEmpty)
           Card(
@@ -1491,10 +1771,15 @@ class _HomePageState extends State<HomePage> {
             ),
           )
         else
-          ...sortedTasks.map((task) {
+          for (var i = 0; i < sortedTasks.length; i++) ...[
+            if (i == 0 || _careDateGroup(sortedTasks[i - 1].dueAt) != _careDateGroup(sortedTasks[i].dueAt))
+              _TimelineDateDivider(date: sortedTasks[i].dueAt,
+                label: _careDateGroup(sortedTasks[i].dueAt) == 'upcoming' ? '即將到來' : null),
+            Builder(builder: (context) {
+            final task = sortedTasks[i];
             final isOverdue = !task.done && task.dueAt.isBefore(DateTime.now());
             final dateText =
-                '${task.dueAt.month}/${task.dueAt.day} ${task.dueAt.hour.toString().padLeft(2, '0')}:${task.dueAt.minute.toString().padLeft(2, '0')}';
+                '${task.dueAt.year}/${task.dueAt.month}/${task.dueAt.day} ${_weekdayLabel(task.dueAt)} ${task.dueAt.hour.toString().padLeft(2, '0')}:${task.dueAt.minute.toString().padLeft(2, '0')}';
             return Card(
               color: Colors.white,
               child: ListTile(
@@ -1508,20 +1793,30 @@ class _HomePageState extends State<HomePage> {
                     decoration: task.done ? TextDecoration.lineThrough : null,
                   ),
                 ),
-                subtitle: Text(
-                  isOverdue ? '$dateText · 已逾期' : dateText,
-                  style: TextStyle(
-                    color: isOverdue ? Theme.of(context).colorScheme.error : null,
-                  ),
+                subtitle: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('毛孩：${_pets.where((pet) => pet.id == task.petId).map((pet) => pet.name).firstOrNull ?? '未指定毛孩'}'),
+                    Text(isOverdue ? '$dateText · 已逾期' : dateText,
+                      style: TextStyle(color: isOverdue ? Theme.of(context).colorScheme.error : null)),
+                    if (task.repeatUnit != 'none') Text(task.repeatLabel),
+                  ],
                 ),
-                trailing: IconButton(
-                  tooltip: '刪除提醒',
-                  onPressed: () => _deleteCareTask(task),
-                  icon: const Icon(Icons.delete_outline),
+                trailing: PopupMenuButton<String>(
+                  tooltip: '待辦選項',
+                  onSelected: (action) {
+                    if (action == 'edit') _showCareTaskEditor(existing: task);
+                    if (action == 'delete') _deleteCareTask(task);
+                  },
+                  itemBuilder: (context) => const [
+                    PopupMenuItem(value: 'edit', child: Text('編輯')),
+                    PopupMenuItem(value: 'delete', child: Text('刪除')),
+                  ],
                 ),
               ),
             );
-          }),
+            }),
+          ],
       ],
     );
   }
@@ -1882,6 +2177,55 @@ class _HomePageState extends State<HomePage> {
   }
 }
 
+String _careDateGroup(DateTime date) {
+  final today = DateUtils.dateOnly(DateTime.now());
+  final day = DateUtils.dateOnly(date);
+  final end = DateTime(today.year, today.month, today.day + 5);
+  if (!day.isBefore(today) && day.isBefore(end)) return 'upcoming';
+  return '${day.year}/${day.month}/${day.day}';
+}
+
+class _TimelineDateDivider extends StatelessWidget {
+  const _TimelineDateDivider({required this.date, this.label});
+
+  final DateTime date;
+  final String? label;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = Theme.of(context).colorScheme.outline;
+    return Padding(
+      padding: const EdgeInsets.only(top: 12, bottom: 6),
+      child: Row(
+        children: [
+          Text(label ?? '${date.year}/${date.month}/${date.day} ${_weekdayLabel(date)}',
+              style: TextStyle(color: color, fontWeight: FontWeight.w600)),
+          const SizedBox(width: 10),
+          Expanded(child: SizedBox(height: 1, child: CustomPaint(
+            painter: _DateDashPainter(color)))),
+        ],
+      ),
+    );
+  }
+}
+
+class _DateDashPainter extends CustomPainter {
+  const _DateDashPainter(this.color);
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()..color = color.withValues(alpha: 0.55)..strokeWidth = 1;
+    for (double x = 0; x < size.width; x += 10) {
+      canvas.drawLine(Offset(x, 0), Offset((x + 5).clamp(0.0, size.width).toDouble(), 0), paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _DateDashPainter oldDelegate) => color != oldDelegate.color;
+}
+
 class _VisitSummaryPage extends StatefulWidget {
   const _VisitSummaryPage({
     required this.pets,
@@ -1964,7 +2308,7 @@ class _VisitSummaryPageState extends State<_VisitSummaryPage> {
       context: context,
       builder: (dialogContext) => AlertDialog(
         scrollable: true,
-        title: const Text('編輯就醫摘要'),
+        title: const Text('編輯期間摘要'),
         content: TextField(
           controller: controller,
           minLines: 6,
@@ -1990,7 +2334,7 @@ class _VisitSummaryPageState extends State<_VisitSummaryPage> {
     await Clipboard.setData(ClipboardData(text: editedSummary ?? summary));
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('就醫摘要已複製。')),
+      const SnackBar(content: Text('期間摘要已複製。')),
     );
   }
 
@@ -1998,7 +2342,7 @@ class _VisitSummaryPageState extends State<_VisitSummaryPage> {
   Widget build(BuildContext context) {
     final matches = records;
     return Scaffold(
-      appBar: AppBar(title: const Text('就醫摘要')),
+      appBar: AppBar(title: const Text('期間摘要')),
       body: ListView(
         padding: const EdgeInsets.all(20),
         children: [
@@ -2057,7 +2401,7 @@ class _VisitSummaryPageState extends State<_VisitSummaryPage> {
             ),
           ],
           const SizedBox(height: 12),
-          const Text('摘要供就醫溝通參考，實際健康狀況請由獸醫評估。',
+          const Text('摘要整理所選期間的日記與健康觀察。',
               style: TextStyle(fontSize: 12)),
         ],
       ),
@@ -2280,10 +2624,12 @@ class _DiaryPhotoPicker extends StatefulWidget {
   const _DiaryPhotoPicker({
     required this.onChanged,
     this.initialBytes,
+    this.centered = false,
   });
 
   final ValueChanged<Uint8List?> onChanged;
   final Uint8List? initialBytes;
+  final bool centered;
 
   @override
   State<_DiaryPhotoPicker> createState() => _DiaryPhotoPickerState();
@@ -2334,7 +2680,7 @@ class _DiaryPhotoPickerState extends State<_DiaryPhotoPicker> {
   @override
   Widget build(BuildContext context) {
     return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+      crossAxisAlignment: widget.centered ? CrossAxisAlignment.center : CrossAxisAlignment.start,
       children: [
         if (_photoBytes != null) ...[
           ClipRRect(
